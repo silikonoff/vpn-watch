@@ -19,7 +19,7 @@ $icon = Join-Path $source 'Watcher.ico'
 $iconResources = foreach ($name in 'Watcher.ico', 'WatcherConnected.ico', 'WatcherWaiting.ico') {
     "/resource:$(Join-Path $source $name),$name"
 }
-& $compiler @common @iconResources '/target:winexe' "/out:$app" "/win32icon:$icon" '/reference:System.Windows.Forms.dll,System.Drawing.dll,System.Core.dll' $ras $schedule $data (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Program.cs')
+& $compiler @common @iconResources '/target:winexe' "/out:$app" "/win32icon:$icon" '/reference:System.Windows.Forms.dll,System.Drawing.dll,System.Core.dll' $ras $schedule $data (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Program.cs') (Join-Path $source 'Dashboard.cs')
 if ($LASTEXITCODE -ne 0) { throw "App compilation failed (exit $LASTEXITCODE)." }
 
 if ($Verify -or $Probe -or $Package) {

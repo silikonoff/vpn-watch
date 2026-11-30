@@ -14,7 +14,7 @@ namespace VpnWatch
 {
     internal static class Program
     {
-        internal const string AppName = "silik-vpn-watcher";
+        internal const string AppName = "VpnWatcher";
 
         [STAThread]
         private static void Main(string[] args)
@@ -91,7 +91,7 @@ namespace VpnWatch
         }
     }
 
-    internal sealed class WatchForm : Form
+    internal sealed partial class WatchForm : Form
     {
         private readonly ComboBox profiles = new ComboBox();
         private readonly Button refresh = new Button(), connect = new Button(), disconnect = new Button(), watch = new Button();
@@ -101,7 +101,7 @@ namespace VpnWatch
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer trayClock = new System.Windows.Forms.Timer { Interval = 1000 };
         private readonly CheckBox startup = new CheckBox(), autoWatch = new CheckBox();
-        private readonly GroupBox historyGroup = new GroupBox { Text = "История событий", Dock = DockStyle.Fill };
+        private readonly Label historyGroup = new Label { Text = "История событий", Dock = DockStyle.Fill };
         private readonly ListBox history = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, HorizontalScrollbar = true };
         private readonly WatchData data;
         private readonly NotifyIcon tray = new NotifyIcon();
@@ -129,10 +129,11 @@ namespace VpnWatch
             Text = Program.AppName;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(640, 525);
-            MinimumSize = new Size(620, 545);
             Font = new Font("Segoe UI", 10);
-            BackColor = Color.White;
+            MinimumSize = SizeFromClientSize(new Size(552, 336));
+            ClientSize = new Size(680, 420);
+            BackColor = Surface;
+            ForeColor = Ink;
             windowIcon = LoadIcon("Watcher.ico", SystemInformation.IconSize);
             Icon = windowIcon;
             Size traySize = SystemInformation.SmallIconSize;
@@ -151,91 +152,8 @@ namespace VpnWatch
             tray.BalloonTipClicked += delegate { RestoreWindow(); };
             trayExit.Click += delegate { exitRequested = true; Close(); };
 
-            var flow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(23, 17, 23, 16) };
-            flow.RowStyles.Add(new RowStyle(SizeType.Absolute, 49));
-            flow.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-            flow.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));
-            flow.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
-            flow.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
-            flow.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-            flow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            Controls.Add(flow);
-
-            var heading = new Label { Text = Program.AppName, Dock = DockStyle.Fill, Font = new Font(Font.FontFamily, 20, FontStyle.Bold), ForeColor = Color.FromArgb(25, 36, 52) };
-            flow.Controls.Add(heading);
-            var pick = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, Margin = Padding.Empty };
-            pick.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
-            pick.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            pick.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 111));
-            pick.Controls.Add(new Label { Text = "VPN-профиль", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 0);
-            profiles.DropDownStyle = ComboBoxStyle.DropDownList;
-            profiles.Dock = DockStyle.Fill;
-            profiles.AccessibleName = "VPN-профиль";
-            profiles.Margin = new Padding(0, 8, 8, 0);
-            pick.Controls.Add(profiles, 1, 0);
-            SetupButton(refresh, "Обновить");
-            pick.Controls.Add(refresh, 2, 0);
-            flow.Controls.Add(pick);
-
-            var card = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(239, 245, 252), ColumnCount = 1, RowCount = 2, Padding = new Padding(12, 6, 10, 6), Margin = new Padding(0, 4, 0, 7) };
-            card.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-            card.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            status.Dock = DockStyle.Fill;
-            status.Font = new Font(Font.FontFamily, 11, FontStyle.Bold);
-            detail.Dock = DockStyle.Fill;
-            detail.ForeColor = Color.FromArgb(42, 60, 85);
-            card.Controls.Add(status);
-            card.Controls.Add(detail);
-            flow.Controls.Add(card);
-
-            var settings = WatchSettings.Load();
-            var group = new GroupBox { Text = "Интервалы, секунды", Dock = DockStyle.Fill, Margin = new Padding(0, 1, 0, 4) };
-            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 2, Padding = new Padding(8, 1, 8, 4) };
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 49));
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 65));
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 51));
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 65));
-            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            AddTimer(grid, "Проверять каждые", poll, 1, 60, settings.Poll, 0, 0);
-            AddTimer(grid, "Ждать подключения", connectTimeout, 10, 600, settings.Connect, 2, 0);
-            AddTimer(grid, "Пауза после ошибки", retry, 1, 300, settings.Retry, 0, 1);
-            AddTimer(grid, "Максимальная пауза", maxRetry, 1, 600, settings.MaxRetry, 2, 1);
-            maxRetry.Minimum = retry.Value;
-            group.Controls.Add(grid);
-            flow.Controls.Add(group);
-
-            startup.Text = "Запускать в трее при входе в Windows";
-            autoWatch.Text = "Сразу включать наблюдение за выбранным профилем";
-            startup.Checked = ReadStartup();
-            autoWatch.Checked = data.StartMonitoring;
-            var options = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-            startup.AutoSize = true;
-            autoWatch.AutoSize = true;
-            options.Controls.Add(startup);
-            options.Controls.Add(autoWatch);
-            flow.Controls.Add(options);
-
-            history.AccessibleName = "История событий VPN";
-            history.Items.AddRange(data.ReadHistory());
-            historyGroup.Controls.Add(history);
-
-            var buttons = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, Margin = Padding.Empty };
-            buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 41));
-            buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 29));
-            buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
-            SetupButton(watch, "Включить наблюдение");
-            watch.BackColor = Color.FromArgb(25, 92, 167);
-            watch.ForeColor = Color.White;
-            watch.FlatStyle = FlatStyle.Flat;
-            watch.FlatAppearance.BorderSize = 0;
-            SetupButton(connect, "Подключить");
-            SetupButton(disconnect, "Отключить");
-            buttons.Controls.Add(watch, 0, 0);
-            buttons.Controls.Add(connect, 1, 0);
-            buttons.Controls.Add(disconnect, 2, 0);
-            flow.Controls.Add(buttons);
-            flow.Controls.Add(historyGroup);
+            BuildDashboard();
+            BuildSettingsPage();
             refresh.Click += async delegate { await RefreshProfiles(); };
             profiles.SelectedIndexChanged += delegate
             {
@@ -278,6 +196,7 @@ namespace VpnWatch
                 windowIcon.Dispose();
                 timer.Dispose();
                 trayClock.Dispose();
+                toolTips.Dispose();
             };
             Render();
         }
@@ -305,11 +224,19 @@ namespace VpnWatch
 
         private static void SetupButton(Button button, string title)
         {
-            button.Text = title; button.Dock = DockStyle.Fill; button.Margin = new Padding(0, 5, 6, 5);
+            button.Text = title;
+            button.Dock = DockStyle.Fill;
+            button.FlatStyle = FlatStyle.Flat;
+            button.BackColor = ControlSurface;
+            button.ForeColor = Ink;
+            button.FlatAppearance.BorderColor = Outline;
+            button.Margin = new Padding(0, 3, 6, 3);
         }
 
         private static void AddTimer(TableLayoutPanel grid, string title, NumericUpDown control, int minimum, int maximum, int value, int x, int y)
         {
+            control.BackColor = ControlSurface;
+            control.ForeColor = Ink;
             control.Minimum = minimum; control.Maximum = maximum; control.Value = value;
             control.Margin = new Padding(0, 0, 7, 0);
             control.Anchor = AnchorStyles.Left | AnchorStyles.Right;
@@ -637,7 +564,10 @@ namespace VpnWatch
 
         private void RenderTrayStatus()
         {
-            string summary = TraySummary(clock.ElapsedMilliseconds);
+            long now = clock.ElapsedMilliseconds;
+            string summary = TraySummary(now);
+            duration.Text = link == LinkState.Up && connectedSince.HasValue
+                ? ShortDuration(now - connectedSince.Value) : schedule.Watching ? summary : "";
             string name = Selected == null ? "" : SingleLine(Selected.ToString());
             // .NET Framework NotifyIcon.Text is limited to 63 UTF-16 code units.
             const string separator = " · ";
@@ -659,6 +589,12 @@ namespace VpnWatch
             bool selected = Selected != null;
             profiles.Enabled = !busy && !schedule.Watching && pending == null;
             refresh.Enabled = profiles.Enabled;
+            bool locked = schedule.Watching || pending != null;
+            lockedProfile.Visible = locked;
+            lockedProfile.Text = selected ? Selected.ToString() : "";
+            profiles.Visible = !locked;
+            refresh.Visible = !locked;
+            picker.SetColumnSpan(lockedProfile.Parent, locked ? 2 : 1);
             autoWatch.Enabled = !busy && (selected || autoWatch.Checked);
             watch.Enabled = selected && !busy;
             watch.Text = schedule.Watching ? "Остановить наблюдение" : "Включить наблюдение";
@@ -667,7 +603,11 @@ namespace VpnWatch
             string state = !selected || !link.HasValue ? "Состояние неизвестно" :
                 link == LinkState.Up ? "Подключён" : pending != null || link == LinkState.Connecting ? "Подключается" :
                 link == LinkState.Disconnecting ? "Отключается" : "Отключён";
-            status.Text = state + (schedule.Watching ? "  ·  Наблюдение включено" : "  ·  Наблюдение выключено");
+            status.Text = !selected ? "Выберите профиль" : !link.HasValue ? "Статус неизвестен" : state;
+            monitoring.Text = schedule.Watching ? "●   Наблюдение включено" : "○   Наблюдение выключено";
+            bool offerDisconnect = pending != null || (link.HasValue && link != LinkState.Down);
+            connect.Visible = !offerDisconnect;
+            disconnect.Visible = offerDisconnect;
             RenderTrayStatus();
             Icon currentTrayIcon = idleTrayIcon;
             if (schedule.Watching)
@@ -676,7 +616,7 @@ namespace VpnWatch
             trayStart.Enabled = watch.Enabled && !schedule.Watching;
             trayStop.Enabled = watch.Enabled && schedule.Watching;
             trayExit.Enabled = !busy;
-            status.ForeColor = link == LinkState.Up ? Color.FromArgb(18, 101, 66) : Color.FromArgb(25, 44, 73);
+            ApplyShieldState(currentTrayIcon);
             long waitMs = schedule.Due - clock.ElapsedMilliseconds;
             detail.Text = message + (schedule.Watching && pending == null && link == LinkState.Down && waitMs > 0 ?
                 " Следующая попытка через " + ((waitMs + 999) / 1000) + " с." : "");
