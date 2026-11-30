@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 
 namespace VpnWatch
@@ -11,6 +12,8 @@ namespace VpnWatch
             {
                 TestSchedule();
                 Console.WriteLine("PASS: explicit start/stop, 2s polling during a long dial, retry ceiling, auth failure classification.");
+                TestWatchData();
+                Console.WriteLine("PASS: profile identity, auto-monitor preference, bounded persistent history, startup command.");
                 if (args.Contains("--probe"))
                 {
                     Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -54,6 +57,45 @@ namespace VpnWatch
             Assert(!schedule.ShouldDial(LinkState.Down, false, 200000), "No retries after stop, even after deadline.");
             Assert(RetrySchedule.MustPause(691) && RetrySchedule.MustPause(RasFailure.NoSavedPassword)
                 && RetrySchedule.MustPause(0x800B010F) && !RetrySchedule.MustPause(628), "Authentication and certificate errors must not be retried blindly.");
+        }
+
+        private static void TestWatchData()
+        {
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "VpnWatch.Tests." + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var first = new WatchData(path);
+                Assert(!first.StartMonitoring && !first.HasProfile, "Fresh settings must leave auto-monitoring off.");
+                var id = Guid.NewGuid();
+                first.StartMonitoring = true;
+                first.SavePreferences(new VpnProfile("Рабочий VPN", @"C:\Test\vpn.pbk", id, false));
+                var loaded = new WatchData(path);
+                Assert(loaded.StartMonitoring && loaded.Matches(new VpnProfile("Переименованный VPN", null, id, false)),
+                    "Restore a profile by identity after restart or rename.");
+                Assert(!loaded.Matches(new VpnProfile("Рабочий VPN", @"C:\Test\vpn.pbk", Guid.NewGuid(), false)),
+                    "A new profile with the same name is not the original profile.");
+                loaded.StartMonitoring = false;
+                loaded.SavePreferences(null);
+                Assert(new WatchData(path).Matches(new VpnProfile("Рабочий VPN", null, id, false)),
+                    "Turning off auto-monitoring without a selected profile must retain the saved identity.");
+                loaded.SavePreferences(new VpnProfile("Test", @"C:\Test\vpn.pbk", Guid.Empty, true));
+                loaded = new WatchData(path);
+                Assert(!loaded.StartMonitoring && loaded.Matches(new VpnProfile("test", @"c:\test\vpn.pbk", Guid.Empty, true))
+                    && !loaded.Matches(new VpnProfile("Test", @"C:\Test\vpn.pbk", Guid.Empty, false)),
+                    "Profiles without an ID must match the Windows name, phone book, and scope.");
+                loaded.SaveHistory(Enumerable.Range(0, 125).Select(n => "Событие " + n));
+                var history = new WatchData(path).ReadHistory();
+                Assert(history.Length == 100 && history[0] == "Событие 0" && history[99] == "Событие 99",
+                    "Keep the newest 100 entries across launches.");
+                Assert(WindowsStartup.Command(@"C:\VPN Tools\watch.exe") == "\"C:\\VPN Tools\\watch.exe\" --tray",
+                    "The Windows startup command must quote the portable executable and request tray mode.");
+            }
+            finally
+            {
+                File.Delete(Path.Combine(path, "preferences.txt"));
+                File.Delete(Path.Combine(path, "history.txt"));
+                if (Directory.Exists(path)) Directory.Delete(path);
+            }
         }
 
         private static void Assert(bool condition, string message)

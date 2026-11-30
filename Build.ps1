@@ -13,9 +13,13 @@ New-Item -ItemType Directory -Path $out -Force | Out-Null
 $common = @('/nologo', '/utf8output', '/codepage:65001', '/platform:x64', '/unsafe+', '/optimize+', '/warnaserror+')
 $ras = Join-Path $source 'Ras.cs'
 $schedule = Join-Path $source 'RetrySchedule.cs'
+$data = Join-Path $source 'WatchData.cs'
 $app = Join-Path $out 'silik-vpn-watcher.exe'
 $icon = Join-Path $source 'Watcher.ico'
-& $compiler @common '/target:winexe' "/out:$app" "/win32icon:$icon" "/resource:$icon,Watcher.ico" '/reference:System.Windows.Forms.dll,System.Drawing.dll,System.Core.dll' $ras $schedule (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Program.cs')
+$iconResources = foreach ($name in 'Watcher.ico', 'WatcherConnected.ico', 'WatcherWaiting.ico') {
+    "/resource:$(Join-Path $source $name),$name"
+}
+& $compiler @common @iconResources '/target:winexe' "/out:$app" "/win32icon:$icon" '/reference:System.Windows.Forms.dll,System.Drawing.dll,System.Core.dll' $ras $schedule $data (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Program.cs')
 if ($LASTEXITCODE -ne 0) { throw "App compilation failed (exit $LASTEXITCODE)." }
 
 if ($Verify -or $Probe -or $Package) {
@@ -23,7 +27,7 @@ if ($Verify -or $Probe -or $Package) {
     New-Item -ItemType Directory -Path $scratch -Force | Out-Null
     $testExe = Join-Path $scratch ('VpnWatch.Tests.' + [guid]::NewGuid().ToString('N') + '.exe')
     try {
-        & $compiler @common '/target:exe' "/out:$testExe" '/reference:System.Core.dll' $ras $schedule (Join-Path $source 'Tests.cs')
+        & $compiler @common '/target:exe' "/out:$testExe" '/reference:System.Core.dll' $ras $schedule $data (Join-Path $source 'Tests.cs')
         if ($LASTEXITCODE -ne 0) { throw "Test compilation failed (exit $LASTEXITCODE)." }
         if ($Verify -or $Package) {
             & $testExe
