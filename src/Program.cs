@@ -93,7 +93,8 @@ namespace VpnWatch
 
     internal sealed partial class WatchForm : Form
     {
-        private readonly ComboBox profiles = new ComboBox();
+        private readonly ListBox profiles = new ListBox();
+        private readonly Label profileLabel = new Label();
         private readonly Button refresh = new Button(), connect = new Button(), disconnect = new Button(), watch = new Button();
         private readonly Label status = new Label(), detail = new Label();
         private readonly NumericUpDown poll = new NumericUpDown(), connectTimeout = new NumericUpDown();
@@ -107,21 +108,43 @@ namespace VpnWatch
         private readonly NotifyIcon tray = new NotifyIcon();
         private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
         private readonly ToolStripLabel trayStatus = new ToolStripLabel();
+        private readonly ToolStripMenuItem trayProfiles = new ToolStripMenuItem("VPN-профили");
         private readonly ToolStripMenuItem trayOpen = new ToolStripMenuItem("Открыть окно");
         private readonly ToolStripMenuItem trayStart = new ToolStripMenuItem("Включить наблюдение");
         private readonly ToolStripMenuItem trayStop = new ToolStripMenuItem("Выключить наблюдение");
         private readonly ToolStripMenuItem trayExit = new ToolStripMenuItem("Выход из программы");
         private readonly Icon windowIcon, idleTrayIcon, connectedTrayIcon, waitingTrayIcon;
         private readonly Stopwatch clock = Stopwatch.StartNew();
-        private readonly RetrySchedule schedule = new RetrySchedule();
-        private LinkState? link;
-        private Ras.DialAttempt pending;
-        private long deadline;
-        private long? connectedSince, outageSince;
-        private int dialNumber;
-        private string intervention = "";
+        private sealed class Session
+        {
+            public VpnProfile Profile;
+            public readonly RetrySchedule Schedule = new RetrySchedule();
+            public LinkState? Link;
+            public Ras.DialAttempt Pending;
+            public long Deadline;
+            public long? ConnectedSince, OutageSince;
+            public int DialNumber;
+            public string Intervention = "";
+            public string Message = "Отметьте VPN для автоматического переподключения.";
+            public bool ManualDial;
+
+            public string StateText
+            {
+                get
+                {
+                    if (!Link.HasValue) return "Неизвестно";
+                    if (Link == LinkState.Up) return "Подключён";
+                    if (Pending != null || Link == LinkState.Connecting) return "Подключается";
+                    return Link == LinkState.Disconnecting ? "Отключается" : "Отключён";
+                }
+            }
+
+            public override string ToString() { return Profile.ToString(); }
+        }
+
+        private readonly List<Session> sessions = new List<Session>();
         private bool busy, closing, exitRequested, settingsChanged;
-        private string message = "Выберите профиль Windows. Наблюдение включается вручную.";
+        private string message = "Чтение VPN-профилей";
 
         public WatchForm(string dataDirectory = null)
         {
@@ -131,7 +154,7 @@ namespace VpnWatch
             AutoScaleMode = AutoScaleMode.Font;
             Font = new Font("Segoe UI", 10);
             MinimumSize = SizeFromClientSize(new Size(552, 336));
-            ClientSize = new Size(680, 420);
+            ClientSize = new Size(780, 500);
             BackColor = Surface;
             ForeColor = Ink;
             windowIcon = LoadIcon("Watcher.ico", SystemInformation.IconSize);
@@ -141,13 +164,30 @@ namespace VpnWatch
             connectedTrayIcon = LoadIcon("WatcherConnected.ico", traySize);
             waitingTrayIcon = LoadIcon("WatcherWaiting.ico", traySize);
             tray.ContextMenuStrip = trayMenu;
-            trayMenu.Items.AddRange(new ToolStripItem[] { trayStatus, new ToolStripSeparator(), trayStart, trayStop, trayOpen, new ToolStripSeparator(), trayExit });
+            trayMenu.Items.AddRange(new ToolStripItem[] { trayStatus, new ToolStripSeparator(), trayProfiles, trayStart, trayStop, trayOpen, new ToolStripSeparator(), trayExit });
+            trayMenu.Opening += delegate
+            {
+                foreach (var old in trayProfiles.DropDownItems.Cast<ToolStripItem>().ToArray()) old.Dispose();
+                foreach (var item in sessions)
+                {
+                    string state = item.Intervention.Length > 0 ? item.Intervention : item.StateText;
+                    var entry = new ToolStripMenuItem(SingleLine(item.ToString()).Replace("&", "&&") + " · " + state);
+                    entry.Checked = item.Schedule.Watching;
+                    entry.Click += delegate
+                    {
+                        if (busy || !sessions.Contains(item)) return;
+                        profiles.SelectedItem = item;
+                        SetWatch(item, !item.Schedule.Watching);
+                    };
+                    trayProfiles.DropDownItems.Add(entry);
+                }
+            };
             tray.MouseDoubleClick += delegate(object sender, MouseEventArgs e)
             {
                 if (e.Button == MouseButtons.Left) RestoreWindow();
             };
-            trayStart.Click += delegate { StartWatch(); };
-            trayStop.Click += delegate { StopMonitoring(); };
+            trayStart.Click += delegate { SetWatch(Selected, true); };
+            trayStop.Click += delegate { SetWatch(Selected, false); };
             trayOpen.Click += delegate { RestoreWindow(); };
             tray.BalloonTipClicked += delegate { RestoreWindow(); };
             trayExit.Click += delegate { exitRequested = true; Close(); };
@@ -158,14 +198,8 @@ namespace VpnWatch
             profiles.SelectedIndexChanged += delegate
             {
                 if (busy) return;
-                ResetProfileStatus();
-                message = "Наблюдение можно включить для выбранного профиля.";
                 SaveProfile();
-                Poll();
-            };
-            profiles.SelectionChangeCommitted += delegate
-            {
-                if (!busy && Selected != null && !data.Matches(Selected)) SaveProfile();
+                Render();
             };
             startup.Click += delegate { ChangeStartup(); };
             autoWatch.Click += delegate
@@ -203,16 +237,13 @@ namespace VpnWatch
 
         internal async Task InitializeAsync(bool startInTray)
         {
-            bool resumeMonitoring = data.StartMonitoring;
             if (startInTray) CreateHandle();
             else Show();
             tray.Visible = true;
             await RefreshProfiles();
             if (closing) return;
             timer.Start();
-            if (!resumeMonitoring || !data.StartMonitoring) return;
-            if (data.Matches(Selected)) StartWatch();
-            else NotifyIntervention("Наблюдение не запущено", "Откройте окно и выберите VPN-профиль.");
+            trayClock.Start();
         }
 
         private static Icon LoadIcon(string resource, Size size)
@@ -245,13 +276,15 @@ namespace VpnWatch
             grid.Controls.Add(control, x + 1, y);
         }
 
-        private VpnProfile Selected { get { return profiles.SelectedItem as VpnProfile; } }
+        private Session Selected { get { return profiles.SelectedItem as Session; } }
 
-        private bool SaveProfile()
+        private bool SaveProfile(IEnumerable<string> targets = null)
         {
             try
             {
-                data.SavePreferences(Selected);
+                if (targets == null && !data.HasTargetList && data.StartMonitoring)
+                    targets = sessions.Where(x => x.Schedule.Watching).Select(x => WatchData.Key(x.Profile));
+                data.SavePreferences(Selected == null ? null : Selected.Profile, targets);
                 return true;
             }
             catch (IOException ex) { ShowSettingsError(ex); }
@@ -287,40 +320,61 @@ namespace VpnWatch
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
-        private void ResetProfileStatus()
-        {
-            link = null;
-            connectedSince = null;
-            intervention = "";
-        }
-
         private async Task RefreshProfiles()
         {
-            if (busy || schedule.Watching || pending != null) return;
+            if (busy || closing) return;
             busy = true;
             Render();
             try
             {
-                List<VpnProfile> items = await Task.Run(() => Ras.Profiles());
+                var items = await Task.Run(() => Ras.Profiles());
                 if (closing) return;
-                ResetProfileStatus();
-                profiles.Items.Clear();
-                foreach (VpnProfile item in items) profiles.Items.Add(item);
-                var matches = items.Where(data.Matches).Take(2).ToList();
-                if (matches.Count == 1) profiles.SelectedItem = matches[0];
-                else if (items.Count > 0 && !data.HasProfile && !data.StartMonitoring)
-                    profiles.SelectedIndex = 0;
-
-                if (items.Count == 0)
-                    message = "Windows не нашла VPN-профилей. Добавьте профиль в параметрах Windows и обновите список.";
-                else if (Selected == null)
+                var previous = sessions.ToDictionary(x => WatchData.Key(x.Profile), StringComparer.OrdinalIgnoreCase);
+                var unique = items.GroupBy(WatchData.Key, StringComparer.OrdinalIgnoreCase)
+                    .Where(group => group.Count() == 1).Select(group => group.First()).ToList();
+                var next = new List<Session>();
+                foreach (var profile in unique)
                 {
-                    message = "Сохранённый VPN-профиль недоступен. Выберите профиль Windows.";
-                    intervention = "Выберите VPN-профиль";
+                    string key = WatchData.Key(profile);
+                    Session item;
+                    if (!previous.TryGetValue(key, out item)) item = new Session();
+                    previous.Remove(key);
+                    item.Profile = profile;
+                    next.Add(item);
                 }
-                else message = "Подключите VPN или сразу включите наблюдение, если вход уже сохранён в Windows.";
+                foreach (var removed in previous.Values)
+                    StopWatch(removed, "", "Профиль недоступен");
+                var added = next.Except(sessions).ToList();
+                sessions.Clear();
+                sessions.AddRange(next);
+                profiles.BeginUpdate();
+                try
+                {
+                    profiles.Items.Clear();
+                    profiles.Items.AddRange(next.ToArray());
+                    profiles.SelectedItem = next.FirstOrDefault(x => data.Matches(x.Profile));
+                    if (Selected == null && !data.HasProfile && next.Count > 0) profiles.SelectedIndex = 0;
+                }
+                finally { profiles.EndUpdate(); }
+                message = next.Count == 0 ? "Добавьте VPN в Windows и обновите список." :
+                    "Сохранённый профиль недоступен. Выберите строку в списке.";
+                if (data.StartMonitoring)
+                {
+                    foreach (var item in added)
+                    {
+                        bool resume = data.HasTargetList ? data.Targets.Contains(WatchData.Key(item.Profile)) : data.Matches(item.Profile);
+                        if (resume) StartWatch(item);
+                    }
+                    int expected = data.HasTargetList ? data.Targets.Count : 1;
+                    if (expected > next.Count(x => x.Schedule.Watching || x.Intervention.Length > 0))
+                        NotifyIntervention("VPN-профиль недоступен", "Проверьте список подключений в VpnWatcher.");
+                }
             }
-            catch (Exception ex) { message = "Не удалось получить список профилей. " + ex.Message; }
+            catch (Exception ex)
+            {
+                message = "Не удалось получить список профилей. " + ex.Message;
+                NotifyIntervention("Ошибка обновления", message);
+            }
             finally
             {
                 busy = false;
@@ -330,157 +384,175 @@ namespace VpnWatch
 
         private void ToggleWatch()
         {
-            if (schedule.Watching) StopMonitoring();
-            else StartWatch();
+            if (Selected != null) SetWatch(Selected, !Selected.Schedule.Watching);
         }
 
-        private void StartWatch()
+        private void SetWatch(Session item, bool enabled)
         {
-            if (Selected == null || busy || closing || schedule.Watching) return;
-            if (!data.Matches(Selected)) SaveProfile();
-            schedule.Start(clock.ElapsedMilliseconds);
-            intervention = "";
-            RecordEvent("Наблюдение включено");
-            trayClock.Start();
-            message = "После обрыва приложение переподключит этот профиль.";
+            if (item == null || busy || closing || item.Schedule.Watching == enabled) return;
+            if (enabled) StartWatch(item);
+            else StopWatch(item, "Наблюдение выключено. Соединение сохранено.");
+            SaveTargets();
             Poll();
         }
 
-        private void StopMonitoring()
+        private void SaveTargets()
         {
-            if (busy || closing || !schedule.Watching) return;
-            StopWatch("Наблюдение выключено. Подключённый туннель оставлен открытым.");
-            Render();
+            SaveProfile(sessions.Where(x => x.Schedule.Watching).Select(x => WatchData.Key(x.Profile)));
         }
 
-        private void StopWatch(string reason, string historyEvent = "Наблюдение выключено")
+        private void StartWatch(Session item)
         {
-            if (schedule.Watching) RecordEvent(historyEvent);
-            schedule.Stop();
-            trayClock.Stop();
-            outageSince = null;
-            dialNumber = 0;
-            message = reason;
-            if (pending == null) return;
-            Ras.DialAttempt attempt = pending;
-            pending = null;
+            item.Schedule.Start(clock.ElapsedMilliseconds);
+            item.Intervention = "";
+            RecordEvent(item, "Наблюдение включено");
+            item.Message = "После обрыва приложение переподключит этот профиль.";
+        }
+
+        private void StopWatch(Session item, string reason, string historyEvent = "Наблюдение выключено")
+        {
+            if (item.Schedule.Watching) RecordEvent(item, historyEvent);
+            item.Schedule.Stop();
+            item.OutageSince = null;
+            item.DialNumber = 0;
+            item.Message = reason;
+            if (item.Pending == null) return;
+            Ras.DialAttempt attempt = item.Pending;
+            item.Pending = null;
             try { attempt.Cancel(true); }
-            catch (Exception ex) { message = reason + " Windows не подтвердила отмену попытки: " + ex.Message; }
+            catch (Exception ex) { item.Message = reason + " Windows не подтвердила отмену попытки: " + ex.Message; }
         }
 
         private void ConnectWithWindows()
         {
-            VpnProfile profile = Selected;
-            if (busy || profile == null || link != LinkState.Down || pending != null) return;
+            var item = Selected;
+            if (busy || item == null || item.Link != LinkState.Down || item.Schedule.Watching) return;
             busy = true;
+            item.ManualDial = true;
             Render();
-            try { message = Ras.ConnectWithDialog(profile, Handle) ? "Windows подключила профиль." : "Подключение отменено."; }
-            catch (Exception ex) { message = ex.Message; }
-            finally { busy = false; Poll(); }
+            try { item.Message = Ras.ConnectWithDialog(item.Profile, Handle) ? "Windows подключила профиль." : "Подключение отменено."; }
+            catch (Exception ex) { item.Message = ex.Message; }
+            finally { item.ManualDial = false; busy = false; Poll(); }
         }
 
         private void DisconnectSelected()
         {
-            VpnProfile profile = Selected;
-            if (busy || profile == null) return;
-            StopWatch("Наблюдение выключено. Windows отключает выбранный VPN.");
-            try { Ras.Disconnect(profile); }
-            catch (Exception ex) { message = ex.Message; }
+            var item = Selected;
+            if (busy || item == null) return;
+            if (item.Schedule.Watching)
+            {
+                StopWatch(item, "Наблюдение выключено.");
+                SaveTargets();
+            }
+            item.Message = "Windows отключает выбранный VPN.";
+            try { Ras.Disconnect(item.Profile); }
+            catch (Exception ex) { item.Message = ex.Message; }
             Poll();
         }
 
         private void Poll()
         {
-            VpnProfile profile = Selected;
-            if (busy || closing) return;
-            if (profile == null) { link = null; Render(); return; }
+            if (closing) return;
+            foreach (var item in sessions)
+                if (!item.ManualDial) PollProfile(item);
+            Render();
+        }
+
+        private void PollProfile(Session item)
+        {
+            var profile = item.Profile;
             long now = clock.ElapsedMilliseconds;
             try
             {
-                ObserveLink(Ras.State(profile), now);
-                if (pending != null)
+                ObserveLink(item, Ras.State(profile), now);
+                if (item.Pending != null)
                 {
-                    long result = pending.Result;
-                    if (result == 0 || (result < 0 && link == LinkState.Up))
+                    long result = item.Pending.Result;
+                    if (result == 0 || (result < 0 && item.Link == LinkState.Up))
                     {
-                        pending.Forget(); pending = null;
-                        schedule.Reset(now);
-                        message = link == LinkState.Up ? "VPN переподключён." : "Windows завершила попытку. Проверяется состояние VPN.";
+                        item.Pending.Forget(); item.Pending = null;
+                        item.Schedule.Reset(now);
+                        item.Message = item.Link == LinkState.Up ? "VPN переподключён." : "Windows завершила попытку. Проверяется состояние VPN.";
                         return;
                     }
-                    else if (result > 0 || now >= deadline)
+                    else if (result > 0 || now >= item.Deadline)
                     {
-                        Ras.DialAttempt attempt = pending;
-                        pending = null;
+                        Ras.DialAttempt attempt = item.Pending;
+                        item.Pending = null;
                         try { attempt.Cancel(result < 0); }
                         catch (Exception ex)
                         {
-                            PauseWatch("Не удалось отменить попытку", ex.Message);
+                            PauseWatch(item, "Не удалось отменить попытку", ex.Message);
                             return;
                         }
                         uint code = result > 0 ? (uint)result : 1460;
-                        RetryAfter(now, code, result > 0 ? Ras.ErrorText(code) : "Windows не завершила подключение за заданное время.");
+                        RetryAfter(item, now, code, result > 0 ? Ras.ErrorText(code) : "Windows не завершила подключение за заданное время.");
                         return;
                     }
                     else return;
                 }
 
-                if (link == LinkState.Up) schedule.Reset(now);
-                if (schedule.ShouldDial(link.Value, pending != null, now))
+                if (item.Link == LinkState.Up) item.Schedule.Reset(now);
+                if (item.Schedule.ShouldDial(item.Link.Value, item.Pending != null, now))
                 {
-                    dialNumber++;
-                    RecordEvent("Попытка подключения №" + dialNumber);
+                    item.DialNumber++;
+                    RecordEvent(item, "Попытка подключения №" + item.DialNumber);
                     try
                     {
-                        pending = Ras.StartDial(profile);
-                        deadline = clock.ElapsedMilliseconds + (long)connectTimeout.Value * 1000;
-                        message = "Идёт переподключение. Повторная попытка дождётся результата Windows.";
+                        item.Pending = Ras.StartDial(profile);
+                        item.Deadline = clock.ElapsedMilliseconds + (long)connectTimeout.Value * 1000;
+                        item.Message = "Идёт переподключение. Повторная попытка дождётся результата Windows.";
                     }
-                    catch (RasFailure ex) { RetryAfter(now, ex.Code, ex.Message); }
+                    catch (RasFailure ex) { RetryAfter(item, now, ex.Code, ex.Message); }
                 }
             }
             catch (Exception ex)
             {
-                link = null;
-                message = "Не удалось проверить состояние VPN. " + ex.Message;
+                item.Link = null;
+                item.Message = "Не удалось проверить состояние VPN. " + ex.Message;
             }
-            finally { Render(); }
+
         }
 
-        private void ObserveLink(LinkState current, long now)
+        private void ObserveLink(Session item, LinkState current, long now)
         {
-            link = current;
+            item.Link = current;
             if (current == LinkState.Up)
             {
-                if (!connectedSince.HasValue)
+                if (item.Intervention.Length > 0)
                 {
-                    connectedSince = now;
-                    if (schedule.Watching)
+                    item.Intervention = "";
+                    item.Message = "VPN подключён. Наблюдение выключено.";
+                }
+                if (!item.ConnectedSince.HasValue)
+                {
+                    item.ConnectedSince = now;
+                    if (item.Schedule.Watching)
                     {
-                        if (outageSince.HasValue)
-                            RecordEvent("VPN восстановлен, перерыв " + ShortDuration(now - outageSince.Value));
-                        else RecordEvent("VPN подключён");
-                        message = "VPN подключён.";
+                        if (item.OutageSince.HasValue)
+                            RecordEvent(item, "VPN восстановлен, перерыв " + ShortDuration(now - item.OutageSince.Value));
+                        else RecordEvent(item, "VPN подключён");
+                        item.Message = "VPN подключён.";
                     }
                 }
-                outageSince = null;
-                dialNumber = 0;
+                item.OutageSince = null;
+                item.DialNumber = 0;
             }
-            else if (connectedSince.HasValue)
+            else if (item.ConnectedSince.HasValue)
             {
-                connectedSince = null;
-                if (schedule.Watching)
+                item.ConnectedSince = null;
+                if (item.Schedule.Watching)
                 {
-                    outageSince = now;
-                    RecordEvent("Связь потеряна");
+                    item.OutageSince = now;
+                    RecordEvent(item, "Связь потеряна");
                 }
             }
         }
 
-        private void RecordEvent(string description)
+        private void RecordEvent(Session item, string description)
         {
             string entry = DateTime.Now.ToString("dd.MM HH:mm:ss", CultureInfo.InvariantCulture) + " · " + description;
-            if (Selected != null) entry += " · " + SingleLine(Selected.ToString());
+            entry += " · " + SingleLine(item.ToString());
             history.Items.Insert(0, entry);
             if (history.Items.Count > WatchData.HistoryLimit) history.Items.RemoveAt(WatchData.HistoryLimit);
             try
@@ -492,15 +564,15 @@ namespace VpnWatch
             catch (UnauthorizedAccessException) { historyGroup.Text = "История событий · запись недоступна"; }
         }
 
-        private void RetryAfter(long now, uint code, string reason)
+        private void RetryAfter(Session item, long now, uint code, string reason)
         {
             if (RetrySchedule.MustPause(code))
             {
-                PauseWatch(InterventionAction(code), reason);
+                PauseWatch(item, InterventionAction(code), reason);
                 return;
             }
-            schedule.Failed(now, (int)retry.Value, (int)maxRetry.Value);
-            message = reason;
+            item.Schedule.Failed(now, (int)retry.Value, (int)maxRetry.Value);
+            item.Message = reason;
         }
 
         private static string InterventionAction(uint code)
@@ -520,11 +592,11 @@ namespace VpnWatch
             }
         }
 
-        private void PauseWatch(string action, string reason)
+        private void PauseWatch(Session item, string action, string reason)
         {
-            StopWatch("Наблюдение приостановлено. " + reason, "Требуется вмешательство. " + action);
-            intervention = action;
-            NotifyIntervention("Наблюдение остановлено", action + ".");
+            StopWatch(item, "Наблюдение приостановлено. " + reason, "Требуется вмешательство. " + action);
+            item.Intervention = action;
+            NotifyIntervention("Наблюдение остановлено", item + " · " + action + ".");
         }
 
         private void NotifyIntervention(string title, string text)
@@ -543,16 +615,15 @@ namespace VpnWatch
             return seconds + " с";
         }
 
-        private string TraySummary(long now)
+        private string TraySummary(Session item, long now)
         {
-            if (intervention.Length != 0) return intervention;
-            if (Selected == null) return busy ? "Чтение VPN-профилей" : "Выберите VPN-профиль";
-            if (!schedule.Watching) return "Наблюдение выключено";
-            if (!link.HasValue) return "Windows не сообщила состояние";
-            if (link == LinkState.Up) return "Подключён " + ShortDuration(now - connectedSince.GetValueOrDefault(now));
-            if (pending != null || link == LinkState.Connecting) return "Идёт подключение";
-            if (link == LinkState.Disconnecting) return "Windows отключает VPN";
-            long remaining = schedule.Due - now;
+            if (item.Intervention.Length != 0) return item.Intervention;
+            if (!item.Schedule.Watching) return "Наблюдение выключено";
+            if (!item.Link.HasValue) return "Windows не сообщила состояние";
+            if (item.Link == LinkState.Up) return "Подключён " + ShortDuration(now - item.ConnectedSince.GetValueOrDefault(now));
+            if (item.Pending != null || item.Link == LinkState.Connecting) return "Идёт подключение";
+            if (item.Link == LinkState.Disconnecting) return "Windows отключает VPN";
+            long remaining = item.Schedule.Due - now;
             if (remaining > 0) return "Повтор через " + ((remaining + 999) / 1000) + " с";
             return "Ожидание проверки VPN";
         }
@@ -565,10 +636,24 @@ namespace VpnWatch
         private void RenderTrayStatus()
         {
             long now = clock.ElapsedMilliseconds;
-            string summary = TraySummary(now);
-            duration.Text = link == LinkState.Up && connectedSince.HasValue
-                ? ShortDuration(now - connectedSince.Value) : schedule.Watching ? summary : "";
-            string name = Selected == null ? "" : SingleLine(Selected.ToString());
+            var active = sessions.Where(x => x.Schedule.Watching).ToList();
+            var selected = Selected;
+            duration.Text = selected == null ? "" : selected.Link == LinkState.Up && selected.ConnectedSince.HasValue
+                ? ShortDuration(now - selected.ConnectedSince.Value) : selected.Schedule.Watching ? TraySummary(selected, now) : "";
+            int up = active.Count(x => x.Link == LinkState.Up);
+            int errors = sessions.Count(x => x.Intervention.Length > 0);
+            var focus = active.Count == 1 ? active[0] : selected;
+            string name = focus == null ? "" : SingleLine(focus.ToString());
+            string summary = focus == null ? "Выберите VPN-профиль" : TraySummary(focus, now);
+            if (active.Count > 1 || errors > 0)
+            {
+                name = "";
+                summary = active.Count == 0 ? "Наблюдение остановлено" : "VPN подключено " + up + " из " + active.Count;
+                if (errors > 0) summary += " · требуют внимания " + errors;
+            }
+            Icon icon = active.Count == 0 ? idleTrayIcon :
+                up == active.Count && errors == 0 ? connectedTrayIcon : waitingTrayIcon;
+            if (tray.Icon != icon) tray.Icon = icon;
             // .NET Framework NotifyIcon.Text is limited to 63 UTF-16 code units.
             const string separator = " · ";
             int available = 63 - separator.Length - summary.Length;
@@ -586,40 +671,31 @@ namespace VpnWatch
 
         private void Render()
         {
-            bool selected = Selected != null;
-            profiles.Enabled = !busy && !schedule.Watching && pending == null;
-            refresh.Enabled = profiles.Enabled;
-            bool locked = schedule.Watching || pending != null;
-            lockedProfile.Visible = locked;
-            lockedProfile.Text = selected ? Selected.ToString() : "";
-            profiles.Visible = !locked;
-            refresh.Visible = !locked;
-            picker.SetColumnSpan(lockedProfile.Parent, locked ? 2 : 1);
-            autoWatch.Enabled = !busy && (selected || autoWatch.Checked);
-            watch.Enabled = selected && !busy;
-            watch.Text = schedule.Watching ? "Остановить наблюдение" : "Включить наблюдение";
-            connect.Enabled = !busy && selected && link == LinkState.Down && pending == null && !schedule.Watching;
-            disconnect.Enabled = !busy && selected && (pending != null || (link.HasValue && link != LinkState.Down));
-            string state = !selected || !link.HasValue ? "Состояние неизвестно" :
-                link == LinkState.Up ? "Подключён" : pending != null || link == LinkState.Connecting ? "Подключается" :
-                link == LinkState.Disconnecting ? "Отключается" : "Отключён";
-            status.Text = !selected ? "Выберите профиль" : !link.HasValue ? "Статус неизвестен" : state;
-            monitoring.Text = schedule.Watching ? "●   Наблюдение включено" : "○   Наблюдение выключено";
-            bool offerDisconnect = pending != null || (link.HasValue && link != LinkState.Down);
+            var item = Selected;
+            bool watching = item != null && item.Schedule.Watching;
+            profiles.Enabled = refresh.Enabled = !busy;
+            profileLabel.Text = "Наблюдение " + sessions.Count(x => x.Schedule.Watching) + " / " + sessions.Count;
+            profiles.Invalidate();
+            autoWatch.Enabled = !busy && (sessions.Any(x => x.Schedule.Watching) || autoWatch.Checked || data.Targets.Count > 0);
+            watch.Enabled = item != null && !busy;
+            watch.Text = watching ? "Остановить наблюдение" : "Включить наблюдение";
+            bool offerDisconnect = item != null && (item.Pending != null || (item.Link.HasValue && item.Link != LinkState.Down));
+            connect.Enabled = !busy && item != null && item.Link == LinkState.Down && !watching;
+            disconnect.Enabled = !busy && offerDisconnect;
             connect.Visible = !offerDisconnect;
             disconnect.Visible = offerDisconnect;
+            status.Text = item == null ? "Выберите профиль" : item.StateText;
+            monitoring.Text = watching ? "●   Наблюдение включено" : "○   Наблюдение выключено";
             RenderTrayStatus();
-            Icon currentTrayIcon = idleTrayIcon;
-            if (schedule.Watching)
-                currentTrayIcon = link == LinkState.Up ? connectedTrayIcon : waitingTrayIcon;
-            if (tray.Icon != currentTrayIcon) tray.Icon = currentTrayIcon;
-            trayStart.Enabled = watch.Enabled && !schedule.Watching;
-            trayStop.Enabled = watch.Enabled && schedule.Watching;
+            trayProfiles.Enabled = !busy && sessions.Count > 0;
+            trayStart.Enabled = watch.Enabled && !watching;
+            trayStop.Enabled = watch.Enabled && watching;
+            string suffix = item == null ? "" : " · " + SingleLine(item.ToString()).Replace("&", "&&");
+            trayStart.Text = "Включить наблюдение" + suffix;
+            trayStop.Text = "Выключить наблюдение" + suffix;
             trayExit.Enabled = !busy;
-            ApplyShieldState(currentTrayIcon);
-            long waitMs = schedule.Due - clock.ElapsedMilliseconds;
-            detail.Text = message + (schedule.Watching && pending == null && link == LinkState.Down && waitMs > 0 ?
-                " Следующая попытка через " + ((waitMs + 999) / 1000) + " с." : "");
+            ApplyShieldState(!watching ? idleTrayIcon : item.Link == LinkState.Up ? connectedTrayIcon : waitingTrayIcon);
+            detail.Text = item == null ? message : item.ToString() + " · " + item.Message;
         }
 
         private void RestoreWindow()
@@ -640,7 +716,8 @@ namespace VpnWatch
             }
             closing = true;
             timer.Stop();
-            StopWatch("");
+            trayClock.Stop();
+            foreach (var item in sessions) StopWatch(item, "");
             tray.Visible = false;
             SaveSettings();
         }

@@ -19,8 +19,6 @@ namespace VpnWatch
         private readonly TableLayoutPanel settingsPage = new TableLayoutPanel();
         private readonly Button settingsButton = new Button(), backButton = new Button();
         private readonly Label duration = new Label(), monitoring = new Label();
-        private readonly Label lockedProfile = new Label();
-        private readonly TableLayoutPanel picker = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
         private readonly PictureBox shield = new PictureBox();
         private readonly ToolTip toolTips = new ToolTip();
         private Color shieldColor;
@@ -93,31 +91,43 @@ namespace VpnWatch
             var right = Stack();
             right.Padding = new Padding(6, 0, 0, 0);
             dashboard.Controls.Add(right, 1, 0);
-            var profileLabel = new Label { Text = "VPN-профиль" };
+            var header = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             StyleLabel(profileLabel, 11, FontStyle.Bold, Muted, ContentAlignment.MiddleLeft);
-            Row(right, profileLabel, 25);
-            picker.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            picker.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            picker.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 98));
-            profiles.DropDownStyle = ComboBoxStyle.DropDownList;
-            profiles.FlatStyle = FlatStyle.Flat;
-            profiles.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            profiles.AccessibleName = profileLabel.Text;
+            SetupButton(refresh, "Обновить");
+            refresh.Dock = DockStyle.Right;
+            refresh.Width = 92;
+            header.Controls.Add(profileLabel);
+            header.Controls.Add(refresh);
+            Row(right, header, 34);
+            profiles.Dock = DockStyle.Fill;
+            profiles.IntegralHeight = false;
+            profiles.BorderStyle = BorderStyle.None;
+            profiles.DrawMode = DrawMode.OwnerDrawFixed;
+            profiles.ItemHeight = 29;
+            profiles.AccessibleName = "VPN-профили. Пробел переключает наблюдение";
             profiles.BackColor = ControlSurface;
             profiles.ForeColor = Ink;
-            var profileField = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 6, 3) };
-            profiles.Dock = DockStyle.Top;
-            lockedProfile.Dock = DockStyle.Fill;
-            lockedProfile.TextAlign = ContentAlignment.MiddleLeft;
-            lockedProfile.Padding = new Padding(12, 0, 8, 0);
-            lockedProfile.BackColor = ControlSurface;
-            lockedProfile.AutoEllipsis = true;
-            profileField.Controls.Add(profiles);
-            profileField.Controls.Add(lockedProfile);
-            picker.Controls.Add(profileField, 0, 0);
-            SetupButton(refresh, "Обновить");
-            picker.Controls.Add(refresh, 1, 0);
-            Row(right, picker, 36);
+            profiles.DrawItem += DrawProfile;
+            profiles.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                int index = profiles.IndexFromPoint(e.Location);
+                if (e.Button == MouseButtons.Left && e.X < 27 && index >= 0 && index == profiles.SelectedIndex)
+                    ToggleWatch();
+            };
+            profiles.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode != Keys.Space) return;
+                e.SuppressKeyPress = true;
+                ToggleWatch();
+            };
+            Row(right, profiles, 0);
+            var profileRow = right.RowStyles[1];
+            profileRow.SizeType = SizeType.Absolute;
+            right.SizeChanged += delegate
+            {
+                int rows = Math.Max(3, Math.Min(8, (right.Height - 220) / profiles.ItemHeight));
+                profileRow.Height = rows * profiles.ItemHeight + profiles.Margin.Vertical;
+            };
 
             var actions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
             actions.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -136,7 +146,7 @@ namespace VpnWatch
             Row(right, actions, 38);
             Row(right, new Panel { Dock = DockStyle.Fill, BackColor = Outline, Margin = new Padding(0, 7, 0, 0) }, 9);
             StyleLabel(historyGroup, 15, FontStyle.Bold, Ink, ContentAlignment.MiddleLeft);
-            Row(right, historyGroup, 36);
+            Row(right, historyGroup, 30);
             history.AccessibleName = "История событий VPN";
             history.DrawMode = DrawMode.OwnerDrawFixed;
             history.ItemHeight = 55;
@@ -153,9 +163,31 @@ namespace VpnWatch
             };
             history.Items.AddRange(data.ReadHistory());
             Row(right, history, 0);
+
             StyleLabel(detail, 9, FontStyle.Regular, Muted, ContentAlignment.MiddleLeft);
             detail.AutoEllipsis = true;
             Row(right, detail, 40);
+        }
+
+        private void DrawProfile(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= profiles.Items.Count) return;
+            var item = (Session)profiles.Items[e.Index];
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            using (var background = new SolidBrush(selected ? Outline : ControlSurface))
+                e.Graphics.FillRectangle(background, e.Bounds);
+            var box = new Rectangle(6, e.Bounds.Top + (e.Bounds.Height - 14) / 2, 14, 14);
+            ControlPaint.DrawCheckBox(e.Graphics, box, item.Schedule.Watching ? ButtonState.Checked : ButtonState.Normal);
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+            int width = Math.Min(138, e.Bounds.Width / 2);
+            var state = new Rectangle(e.Bounds.Right - width - 5, e.Bounds.Top, width, e.Bounds.Height);
+            var name = new Rectangle(26, state.Top, Math.Max(1, state.Left - 29), state.Height);
+            string caption = item.Intervention.Length > 0 ? "Проверить" : item.StateText;
+            Color color = item.Intervention.Length > 0 ? Color.Orange :
+                item.Link == LinkState.Up ? Color.LightGreen : item.Schedule.Watching ? Color.Orange : Ink;
+            TextRenderer.DrawText(e.Graphics, item.ToString(), e.Font, name, Ink, flags);
+            TextRenderer.DrawText(e.Graphics, caption, e.Font, state, color, flags | TextFormatFlags.Right);
         }
 
         private void BuildSettingsPage()
@@ -189,7 +221,7 @@ namespace VpnWatch
             StyleLabel(login, 13, FontStyle.Bold, Muted, ContentAlignment.BottomLeft);
             Row(settingsPage, login, 33);
             startup.Text = "Запускать в трее при входе в Windows";
-            autoWatch.Text = "Сразу включать наблюдение за выбранным профилем";
+            autoWatch.Text = "При запуске наблюдать за отмеченными VPN";
             startup.Checked = ReadStartup();
             autoWatch.Checked = data.StartMonitoring;
             startup.Dock = autoWatch.Dock = DockStyle.Fill;

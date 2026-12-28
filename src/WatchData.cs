@@ -18,13 +18,22 @@ namespace VpnWatch
         private bool profileAllUsers;
 
         public bool StartMonitoring;
+        public readonly HashSet<string> Targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public bool HasTargetList { get; private set; }
+
+        public static string Key(VpnProfile profile)
+        {
+            string identity = profile.Id != Guid.Empty ? profile.Id.ToString() :
+                profile.Name + "\0" + (profile.Book ?? "");
+            return (profile.AllUsers ? "shared:" : "user:") + identity;
+        }
         public bool HasProfile { get { return profileName.Length != 0; } }
 
         public WatchData(string directory)
         {
             this.directory = directory;
-            string[] lines = Read("preferences.txt", 8192);
-            if (lines.Length != 5) return;
+            string[] lines = Read("preferences.txt", 1048576);
+            if (lines.Length < 5 || (lines.Length > 5 && lines[5] != "targets-v1")) return;
             bool auto, allUsers;
             Guid id;
             if (!Boolean.TryParse(lines[0], out auto) || !Guid.TryParse(lines[1], out id) ||
@@ -32,6 +41,11 @@ namespace VpnWatch
             try
             {
                 string name = Decode(lines[3]), book = Decode(lines[4]);
+                if (lines.Length > 5)
+                {
+                    Targets.UnionWith(lines.Skip(6).Select(Decode).ToArray());
+                    HasTargetList = true;
+                }
                 StartMonitoring = auto;
                 profileId = id;
                 profileAllUsers = allUsers;
@@ -59,13 +73,26 @@ namespace VpnWatch
                    String.Equals(profileBook, profile.Book ?? "", StringComparison.OrdinalIgnoreCase);
         }
 
-        public void SavePreferences(VpnProfile profile)
+        public void SavePreferences(VpnProfile profile, IEnumerable<string> targets = null)
         {
             var id = profile == null ? profileId : profile.Id;
             var name = profile == null ? profileName : profile.Name;
             var book = profile == null ? profileBook : profile.Book ?? "";
             var allUsers = profile == null ? profileAllUsers : profile.AllUsers;
-            Write("preferences.txt", new[] { StartMonitoring.ToString(), id.ToString(), allUsers.ToString(), Encode(name), Encode(book) });
+            var lines = new List<string> { StartMonitoring.ToString(), id.ToString(), allUsers.ToString(), Encode(name), Encode(book) };
+            var saved = targets == null ? Targets.ToArray() : targets.ToArray();
+            if (targets != null || HasTargetList)
+            {
+                lines.Add("targets-v1");
+                lines.AddRange(saved.Select(Encode));
+            }
+            Write("preferences.txt", lines);
+            if (targets != null)
+            {
+                Targets.Clear();
+                Targets.UnionWith(saved);
+                HasTargetList = true;
+            }
             profileId = id;
             profileName = name;
             profileBook = book;

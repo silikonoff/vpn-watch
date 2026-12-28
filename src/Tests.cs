@@ -83,6 +83,17 @@ namespace VpnWatch
                 Assert(!loaded.StartMonitoring && loaded.Matches(new VpnProfile("test", @"c:\test\vpn.pbk", Guid.Empty, true))
                     && !loaded.Matches(new VpnProfile("Test", @"C:\Test\vpn.pbk", Guid.Empty, false)),
                     "Profiles without an ID must match the Windows name, phone book, and scope.");
+                var office = new VpnProfile("Офис", null, Guid.NewGuid(), false);
+                var branch = new VpnProfile("Филиал", null, Guid.NewGuid(), true);
+                loaded.SavePreferences(office, new[] { WatchData.Key(office), WatchData.Key(branch) });
+                loaded = new WatchData(path);
+                loaded.SavePreferences(branch);
+                var group = new WatchData(path);
+                Assert(group.HasTargetList && group.Targets.Count == 2 && group.Targets.Contains(WatchData.Key(office))
+                    && group.Targets.Contains(WatchData.Key(branch)), "Focus changes preserve both watched VPNs.");
+                group.SavePreferences(branch, new string[0]);
+                group = new WatchData(path);
+                Assert(group.HasTargetList && group.Targets.Count == 0, "Empty watch set must not resume the focused VPN.");
                 loaded.SaveHistory(Enumerable.Range(0, 125).Select(n => "Событие " + n));
                 var history = new WatchData(path).ReadHistory();
                 Assert(history.Length == 100 && history[0] == "Событие 0" && history[99] == "Событие 99",
